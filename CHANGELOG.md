@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Donations API omits donated data by default (breaking)**: The Donations API (`/api/project/<project URL ID>/donations`) no longer returns the `data` field for each donation unless `include_data=true` is passed as a URL parameter. Without it, only `participant`, `time_submitted`, `status`, and `consent` are returned, and the donated data is neither loaded from the database nor decrypted. This prevents memory spikes when the endpoint is used to check which participants have completed their donation.
+
+### Improved
+
+- **Donations API performance**: Participants are now fetched together with the donations, avoiding one additional database query per donation.
+
+### Update Guide
+
+API clients that rely on the donated data must add `include_data=true` to their requests to the Donations API (e.g., `?participants=ID1,ID2&include_data=true`).
+
 ## 2.1.7 - 2025-11-27
 
 ### Fixed

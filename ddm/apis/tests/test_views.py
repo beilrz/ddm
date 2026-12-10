@@ -212,7 +212,7 @@ class TestAPIs(TestCase):
         url = reverse(
             'ddm_apis:donations',
             args=[self.project_base.url_id]
-        ) + f'?participants={self.participant_a.external_id},nonsense'
+        ) + f'?participants={self.participant_a.external_id},nonsense&include_data=true'
         response = client.get(url)
         self.assertEqual(response.status_code, 200)
         self.assertDictEqual(response.data, expected_response)
@@ -255,11 +255,44 @@ class TestAPIs(TestCase):
         query_string = (
             f'?blueprints={self.blueprint_a.pk},123&'
             f'participants={self.participant_a.external_id},'
-            f'{self.participant_b.external_id}'
+            f'{self.participant_b.external_id}&include_data=true'
         )
         response = client.get(url + query_string)
         self.assertEqual(response.status_code, 200)
         self.assertDictEqual(response.data, expected_response)
+
+    def test_donations_api_get_omits_data_by_default(self):
+        token = self.project_base.create_token()
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION='Token ' + token.key)
+
+        expected_response = {
+            'blueprints': {
+                f'{self.blueprint_a.pk}': {
+                    'blueprint_name': f'{self.blueprint_a.name}',
+                    'donations': [
+                        {
+                            'participant': f'{self.participant_a.external_id}',
+                            'time_submitted': f'{localtime(self.donation_pA_a.time_submitted).isoformat()}',
+                            'status': f'{self.donation_pA_a.status}',
+                            'consent': self.donation_pA_a.consent,
+                        },
+                    ],
+                },
+            },
+            'metadata': {
+                'n_blueprints': 1
+            }
+        }
+        base_url = reverse('ddm_apis:donations', args=[self.project_base.url_id])
+        query_string = (
+            f'?blueprints={self.blueprint_a.pk}&'
+            f'participants={self.participant_a.external_id}'
+        )
+        for suffix in ['', '&include_data=false', '&include_data=nonsense']:
+            response = client.get(base_url + query_string + suffix)
+            self.assertEqual(response.status_code, 200)
+            self.assertDictEqual(response.data, expected_response)
 
     def test_donations_api_get_with_valid_api_credentials_no_participants_404(self):
         token = self.project_base.create_token()

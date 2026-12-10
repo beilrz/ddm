@@ -13,7 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ddm.apis.serializers import (
-    DataDonationSerializer, ResponseSerializer, ParticipantSerializer,
+    DataDonationSerializer, DataDonationStatusSerializer, ResponseSerializer, ParticipantSerializer,
     ResponseSerializerWithSnapshot, ProjectSerializer
 )
 from ddm.auth.models import ProjectTokenAuthenticator
@@ -135,6 +135,11 @@ class ProjectDonationsListView(ListAPIView, DDMAPIMixin):
         donations should be returned (e.g. ?blueprints='BP-ID1,BP-ID2,BP-ID3').
         If not specified, donations for all blueprints associated with the
         project are returned.
+    - include_data (optional): If set to 'true', the (decrypted) donated data
+        is included for each donation under the key 'data'
+        (e.g. ?include_data=true). Defaults to false, in which case only the
+        donation metadata (participant, time_submitted, status, consent) is
+        returned and the donated data is neither loaded nor decrypted.
 
     Error Responses:
     - 400 Bad Request: If there's an issue with the input data.
@@ -172,9 +177,16 @@ class ProjectDonationsListView(ListAPIView, DDMAPIMixin):
             blueprint_ids = blueprint_param.split(',')
             return blueprints.filter(pk__in=blueprint_ids)
 
-    def get_donations(self, blueprint, participants):
+    def include_data(self):
+        param = self.request.query_params.get('include_data', 'false')
+        return param.strip().lower() in ('true', '1', 'yes')
+
+    def get_donations(self, blueprint, participants, include_data=True):
         donations = blueprint.datadonation_set.filter(
-            participant__in=participants)
+            participant__in=participants).select_related('participant')
+        if not include_data:
+            # Do not load the (potentially large) data payload from the db.
+            donations = donations.defer('data')
         return donations
 
     def get_metadata(self, project):
@@ -196,12 +208,20 @@ class ProjectDonationsListView(ListAPIView, DDMAPIMixin):
             }
         }
 
-        decryptor = Decryption(self.project.secret_key, self.project.get_salt())
+        include_data = self.include_data()
+        if include_data:
+            decryptor = Decryption(self.project.secret_key, self.project.get_salt())
+
         for blueprint in blueprints:
-            donations = self.get_donations(blueprint, participants)
+            donations = self.get_donations(blueprint, participants, include_data)
+            if include_data:
+                serialized = DataDonationSerializer(
+                    donations, many=True, decryptor=decryptor).data
+            else:
+                serialized = DataDonationStatusSerializer(donations, many=True).data
             response['blueprints'][f'{blueprint.pk}'] = {
                 'blueprint_name': blueprint.name,
-                'donations': DataDonationSerializer(donations, many=True, decryptor=decryptor).data
+                'donations': serialized
             }
 
         self.create_event_log(
