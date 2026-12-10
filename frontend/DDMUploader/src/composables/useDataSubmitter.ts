@@ -1,14 +1,58 @@
 import JSZip from "jszip";
 import {ref, Ref} from "vue";
 import {UploaderOutcome} from "@uploader/types/UploaderOutcome";
-import {PostData} from "@uploader/types/PostData";
+import {DonationManifest, PostData} from "@uploader/types/PostData";
+
+export const MANIFEST_FILENAME = "data_donation.json";
+
+/**
+ * Returns the name of the file that holds the extracted data of a blueprint
+ * within the ZIP archive sent to the server.
+ */
+export function getBlueprintDataFilename(blueprintId: number | string): string {
+  return `blueprint_${blueprintId}.json`;
+}
+
+/**
+ * Creates the compressed ZIP file that is sent to the server.
+ *
+ * The archive contains:
+ * - "data_donation.json": Maps blueprint IDs to their consent and status.
+ * - "blueprint_<ID>.json": One file per blueprint holding the extracted data as
+ *   a JSON array.
+ *
+ * The extracted data is kept in separate files so that the server can encrypt
+ * and store it as a stream, without having to parse it.
+ *
+ * @param data - The data to submit, mapped by blueprint ID
+ * @returns A Blob containing the compressed ZIP file
+ */
+export async function createDonationZip(data: PostData): Promise<Blob> {
+  const zip = new JSZip();
+  const manifest: DonationManifest = {};
+
+  for (const [blueprintId, blueprintData] of Object.entries(data)) {
+    manifest[blueprintId] = {
+      consent: blueprintData.consent,
+      status: blueprintData.status
+    };
+    zip.file(getBlueprintDataFilename(blueprintId), JSON.stringify(blueprintData.extractedData));
+  }
+  zip.file(MANIFEST_FILENAME, JSON.stringify(manifest));
+
+  return await zip.generateAsync({
+    type: "blob",
+    compression: "DEFLATE",
+    compressionOptions: {level: 5}
+  });
+}
 
 /**
  * Composable: useDataSubmitter
  *
  * Handles the preparation and submission of extracted blueprint data to the server.
- * Gathers data from all uploaders, compresses it into a ZIP file, and submits it
- * via a form POST request.
+ * Gathers data from all uploaders, compresses it into a ZIP file (see
+ * createDonationZip), and submits it via a form POST request.
  *
  * Features:
  * - Collects data and consent information from all uploader outcomes
@@ -73,24 +117,6 @@ export function useDataSubmitter(
   }
 
   /**
-   * Creates a compressed ZIP file containing the provided data.
-   *
-   * @param data - The data to compress (will be JSON stringified)
-   * @param filename - Name of the file within the ZIP archive
-   * @returns A Blob containing the compressed ZIP file
-   */
-  async function createZip(data: PostData, filename: string): Promise<Blob> {
-    const zip = new JSZip();
-    zip.file(filename, JSON.stringify(data));
-
-    return await zip.generateAsync({
-      type: "blob",
-      compression: "DEFLATE",
-      compressionOptions: {level: 5}
-    });
-  }
-
-  /**
    * Submits the gathered data to the server.
    *
    * This function:
@@ -114,7 +140,7 @@ export function useDataSubmitter(
       return false;
     }
 
-    const dataBlob: Blob = await createZip(postData, "data_donation.json");
+    const dataBlob: Blob = await createDonationZip(postData);
 
     // Add data to form.
     const formElement = document.getElementById("uploader-form") as HTMLFormElement | null;

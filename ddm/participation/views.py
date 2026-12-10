@@ -1,3 +1,4 @@
+import codecs
 import json
 import zipfile
 from json import JSONDecodeError
@@ -14,6 +15,7 @@ from django.views.decorators.cache import cache_page
 
 from ddm.core.utils.user_content.template import render_user_content
 from ddm.datadonation.models import DonationBlueprint, FileUploader
+from ddm.encryption.models import Encryption, ENCRYPTION_CHUNK_SIZE
 from ddm.logging.utils import log_server_exception
 from ddm.participation.models import Participant
 from ddm.projects.models import DonationProject
@@ -257,6 +259,19 @@ class DataDonationView(ParticipationFlowBaseView):
         return HttpResponseRedirect(redirect_url)
 
     def process_uploads(self, files):
+        """
+        Processes the zip file sent by the uploader application.
+
+        The zip file is expected to contain a file 'data_donation.json' that
+        holds one entry per blueprint ID with the keys 'consent' and 'status'.
+        The data extracted for a blueprint is expected as a JSON array in a
+        separate file 'blueprint_<blueprint ID>.json'. This file is encrypted
+        in chunks while it is read from the zip file and is never parsed.
+
+        For compatibility with previous versions of the uploader application,
+        entries that directly hold the extracted data under the key
+        'extractedData' are still accepted.
+        """
         try:
             file = files['post_data']
         except (MultiValueDictKeyError, KeyError) as e:
@@ -305,7 +320,64 @@ class DataDonationView(ParticipationFlowBaseView):
                        'this project.')
                 log_server_exception(self.object, msg)
                 return
-            blueprint.process_donation(blueprint_data, self.participant)
+
+            if isinstance(blueprint_data, dict) and 'extractedData' not in blueprint_data:
+                encrypted_data = self.encrypt_extracted_data(unzipped_file, blueprint)
+                if encrypted_data is None:
+                    continue
+                blueprint.process_donation(
+                    blueprint_data, self.participant, encrypted_data=encrypted_data)
+            else:
+                blueprint.process_donation(blueprint_data, self.participant)
+
+    def encrypt_extracted_data(self, unzipped_file, blueprint):
+        """
+        Reads the data extracted for the given blueprint from the uploaded zip
+        file and encrypts it chunk by chunk.
+
+        Returns the encrypted data or None, if the data is missing or invalid.
+        """
+        file_name = f'blueprint_{blueprint.pk}.json'
+        if file_name not in unzipped_file.namelist():
+            msg = ('Data Donation Processing Exception: Expected file '
+                   f'"{file_name}" is not in namelist.')
+            log_server_exception(self.object, msg)
+            return None
+
+        encryptor = Encryption(
+            self.object.secret_key, self.object.get_salt(), self.object.public_key)
+        try:
+            with unzipped_file.open(file_name) as data_file:
+                return encryptor.encrypt_stream(self.read_json_array_chunks(data_file))
+        except (ValueError, zipfile.BadZipFile) as e:
+            msg = ('Data Donation Processing Exception: Donated data in '
+                   f'"{file_name}" could not be read. {e}')
+            log_server_exception(self.object, msg)
+            return None
+
+    @staticmethod
+    def read_json_array_chunks(data_file):
+        """
+        Yields the content of a file in chunks and raises a ValueError, if the
+        content is not valid UTF-8 or is not enclosed in square brackets.
+
+        The content is not parsed. Whether it is a valid JSON array is
+        therefore only verified superficially.
+        """
+        decoder = codecs.getincrementaldecoder('utf-8')()
+        first_byte = last_byte = b''
+        while True:
+            chunk = data_file.read(ENCRYPTION_CHUNK_SIZE)
+            if not chunk:
+                break
+            decoder.decode(chunk)
+            first_byte = first_byte or chunk[:1]
+            last_byte = chunk[-1:]
+            yield chunk
+        decoder.decode(b'', final=True)
+
+        if first_byte != b'[' or last_byte != b']':
+            raise ValueError('Expected a JSON array.')
 
 
 class QuestionnaireView(ParticipationFlowBaseView):

@@ -1,3 +1,10 @@
+import base64
+import json
+
+from Crypto.Cipher import AES, PKCS1_OAEP
+from Crypto.PublicKey import RSA
+from Crypto.Random import get_random_bytes
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -28,6 +35,62 @@ class TestEncryptedFieldIsolated(TestCase):
         enc_text = Encryption(public=pub).encrypt(text)
         self.assertNotEqual(text, enc_text)
         self.assertEqual(text, dec.decrypt(enc_text))
+
+    def test_decrypt_data_encrypted_with_previous_implementation(self):
+        """
+        Data stored before the introduction of chunked encryption (base64
+        encoded with line breaks) must still be decryptable.
+        """
+        data = {'some_data': 'some_value', 'more_data': 200 * 'ä😀'}
+        session_key = get_random_bytes(16)
+        cipher_aes = AES.new(session_key, AES.MODE_EAX)
+        cipher_data, tag = cipher_aes.encrypt_and_digest(bytes(json.dumps(data), 'utf-8'))
+        public_key = Encryption.get_public_key(secret='foo', salt='bar')
+        encrypted_session_key = PKCS1_OAEP.new(RSA.importKey(public_key)).encrypt(session_key)
+        legacy_value = base64.encodebytes(encrypted_session_key + cipher_aes.nonce + tag + cipher_data)
+
+        self.assertIn(b'\n', legacy_value)
+        self.assertEqual(data, Decryption(secret='foo', salt='bar').decrypt(legacy_value))
+
+    def test_encrypt_stream(self):
+        enc = Encryption(secret='foo', salt='bar')
+        dec = Decryption(secret='foo', salt='bar')
+        data = [{'title': f'entry {i}', 'text': 'ä😀 text'} for i in range(50)]
+        raw = json.dumps(data, ensure_ascii=False).encode('utf-8')
+
+        for chunk_size in [1, 2, 3, 4, 7, 1000, len(raw)]:
+            with self.subTest(chunk_size=chunk_size):
+                chunks = [raw[i:i + chunk_size] for i in range(0, len(raw), chunk_size)]
+                encrypted = enc.encrypt_stream(iter(chunks))
+                self.assertNotIn(raw[:20], encrypted)
+                self.assertEqual(data, dec.decrypt(encrypted))
+
+    def test_encrypt_stream_short_or_empty_input(self):
+        enc = Encryption(secret='foo', salt='bar')
+        dec = Decryption(secret='foo', salt='bar')
+        for raw in [b'[]', b'1', b'""']:
+            with self.subTest(raw=raw):
+                self.assertEqual(json.loads(raw), dec.decrypt(enc.encrypt_stream([raw])))
+
+        # Nothing to decrypt results in an empty string, which is not valid JSON.
+        with self.assertRaises(ValueError):
+            dec.decrypt(enc.encrypt_stream([]))
+
+    def test_encrypt_stream_with_header_length_not_divisible_by_three(self):
+        """
+        The header of a 1024 bit RSA key is 160 bytes long, so that header and
+        encrypted data cannot be base64 encoded independently of each other.
+        """
+        rsa_key = RSA.generate(1024)
+        enc = Encryption(public=rsa_key.publickey().exportKey())
+        dec = Decryption.__new__(Decryption)
+        dec.rsa = rsa_key
+
+        for raw in [b'[]', b'[1]', b'[12]', b'[123, 456, "abc"]']:
+            for chunk_size in [1, 2, 5]:
+                with self.subTest(raw=raw, chunk_size=chunk_size):
+                    chunks = [raw[i:i + chunk_size] for i in range(0, len(raw), chunk_size)]
+                    self.assertEqual(json.loads(raw), dec.decrypt(enc.encrypt_stream(chunks)))
 
 
 @override_settings(DDM_SETTINGS={'EMAIL_PERMISSION_CHECK':  r'.*(\.|@)mail\.com$', })
