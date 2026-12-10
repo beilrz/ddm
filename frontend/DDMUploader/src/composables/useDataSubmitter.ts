@@ -14,6 +14,18 @@ export function getBlueprintDataFilename(blueprintId: number | string): string {
 }
 
 /**
+ * Serializes a value to JSON and encodes it as UTF-8.
+ *
+ * The encoded bytes are passed to JSZip instead of a string, because JSZip
+ * encodes strings in chunks of 16384 characters. If a chunk boundary falls
+ * between the two UTF-16 surrogates of a character (e.g., an emoji), JSZip
+ * encodes each surrogate on its own, which results in invalid UTF-8.
+ */
+function encodeJson(value: unknown): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(value));
+}
+
+/**
  * Creates the compressed ZIP file that is sent to the server.
  *
  * The archive contains:
@@ -36,9 +48,9 @@ export async function createDonationZip(data: PostData): Promise<Blob> {
       consent: blueprintData.consent,
       status: blueprintData.status
     };
-    zip.file(getBlueprintDataFilename(blueprintId), JSON.stringify(blueprintData.extractedData));
+    zip.file(getBlueprintDataFilename(blueprintId), encodeJson(blueprintData.extractedData));
   }
-  zip.file(MANIFEST_FILENAME, JSON.stringify(manifest));
+  zip.file(MANIFEST_FILENAME, encodeJson(manifest));
 
   return await zip.generateAsync({
     type: "blob",

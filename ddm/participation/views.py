@@ -1,4 +1,3 @@
-import codecs
 import json
 import zipfile
 from json import JSONDecodeError
@@ -13,6 +12,7 @@ from django.views.generic import TemplateView
 from django.views.generic.detail import DetailView
 from django.views.decorators.cache import cache_page
 
+from ddm.core.utils.encoding import Utf8Repairer, decode_utf8_with_repair
 from ddm.core.utils.user_content.template import render_user_content
 from ddm.datadonation.models import DonationBlueprint, FileUploader
 from ddm.encryption.models import Encryption, ENCRYPTION_CHUNK_SIZE
@@ -298,7 +298,8 @@ class DataDonationView(ParticipationFlowBaseView):
             file_data = json.loads(unzipped_file.read('data_donation.json').decode('utf-8'))
         except UnicodeDecodeError:
             try:
-                file_data = json.loads(unzipped_file.read('data_donation.json').decode('latin-1'))
+                file_data = json.loads(self.decode_invalid_utf8(
+                    unzipped_file.read('data_donation.json')))
             except ValueError:
                 msg = 'Donated data could not be decoded - tried both utf-8 and latin-1 decoding.'
                 log_server_exception(self.object, msg)
@@ -330,12 +331,31 @@ class DataDonationView(ParticipationFlowBaseView):
             else:
                 blueprint.process_donation(blueprint_data, self.participant)
 
+    @staticmethod
+    def decode_invalid_utf8(data):
+        """
+        Decodes data that is not valid UTF-8.
+
+        Previous versions of the uploader application may send characters
+        outside the Basic Multilingual Plane (e.g., emojis) as separately
+        encoded surrogates. These are restored without loss. If the data is
+        invalid for another reason, it is decoded as latin-1.
+        """
+        try:
+            return decode_utf8_with_repair(data, replace_invalid=False)[0]
+        except UnicodeDecodeError:
+            return data.decode('latin-1')
+
     def encrypt_extracted_data(self, unzipped_file, blueprint):
         """
         Reads the data extracted for the given blueprint from the uploaded zip
         file and encrypts it chunk by chunk.
 
-        Returns the encrypted data or None, if the data is missing or invalid.
+        Data that is not valid UTF-8 is repaired and stored nonetheless (see
+        read_json_array_chunks()).
+
+        Returns the encrypted data or None, if the data is missing or is not
+        enclosed in square brackets.
         """
         file_name = f'blueprint_{blueprint.pk}.json'
         if file_name not in unzipped_file.namelist():
@@ -346,35 +366,52 @@ class DataDonationView(ParticipationFlowBaseView):
 
         encryptor = Encryption(
             self.object.secret_key, self.object.get_salt(), self.object.public_key)
+        repairer = Utf8Repairer()
         try:
             with unzipped_file.open(file_name) as data_file:
-                return encryptor.encrypt_stream(self.read_json_array_chunks(data_file))
+                encrypted_data = encryptor.encrypt_stream(
+                    self.read_json_array_chunks(data_file, repairer))
         except (ValueError, zipfile.BadZipFile) as e:
             msg = ('Data Donation Processing Exception: Donated data in '
                    f'"{file_name}" could not be read. {e}')
             log_server_exception(self.object, msg)
             return None
 
+        if repairer.lossy:
+            msg = ('Data Donation Processing Exception: Donated data in '
+                   f'"{file_name}" contained invalid UTF-8 data. The invalid '
+                   'parts were replaced with the replacement character '
+                   '(U+FFFD) and the donation was stored nonetheless.')
+            log_server_exception(self.object, msg)
+        return encrypted_data
+
     @staticmethod
-    def read_json_array_chunks(data_file):
+    def read_json_array_chunks(data_file, repairer=None):
         """
-        Yields the content of a file in chunks and raises a ValueError, if the
-        content is not valid UTF-8 or is not enclosed in square brackets.
+        Yields the content of a file in chunks of valid UTF-8 and raises a
+        ValueError, if the content is not enclosed in square brackets.
+
+        Content that is not valid UTF-8 is repaired instead of being rejected
+        (see Utf8Repairer): Characters that were sent as separately encoded
+        surrogates are restored and other invalid bytes are replaced.
 
         The content is not parsed. Whether it is a valid JSON array is
         therefore only verified superficially.
         """
-        decoder = codecs.getincrementaldecoder('utf-8')()
+        if repairer is None:
+            repairer = Utf8Repairer()
+
         first_byte = last_byte = b''
         while True:
-            chunk = data_file.read(ENCRYPTION_CHUNK_SIZE)
-            if not chunk:
+            data = data_file.read(ENCRYPTION_CHUNK_SIZE)
+            # The final call returns what the repairer may still hold back.
+            chunk = repairer.decode(data, final=not data).encode('utf-8')
+            if chunk:
+                first_byte = first_byte or chunk[:1]
+                last_byte = chunk[-1:]
+                yield chunk
+            if not data:
                 break
-            decoder.decode(chunk)
-            first_byte = first_byte or chunk[:1]
-            last_byte = chunk[-1:]
-            yield chunk
-        decoder.decode(b'', final=True)
 
         if first_byte != b'[' or last_byte != b']':
             raise ValueError('Expected a JSON array.')

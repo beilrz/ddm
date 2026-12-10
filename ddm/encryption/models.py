@@ -13,6 +13,8 @@ from Crypto.Hash import HMAC
 from Crypto.PublicKey import RSA
 from Crypto.Random import get_random_bytes
 
+from ddm.core.utils.encoding import decode_utf8_with_repair
+
 
 # Number of bytes that are encrypted and encoded in one step. Must be a
 # multiple of 3, so that the base64 output of consecutive chunks can be
@@ -163,4 +165,9 @@ class Decryption(AsyncSyncCrypto):
         session_key = PKCS1_OAEP.new(self.rsa).decrypt(encrypted_session_key)
         cipher_aes = AES.new(session_key, AES.MODE_EAX, nonce)
         decrypted = cipher_aes.decrypt_and_verify(cipher_data, tag)
-        return json.loads(decrypted.decode('utf-8'))
+        try:
+            decoded = decrypted.decode('utf-8')
+        except UnicodeDecodeError:
+            # Do not fail on data that was stored with invalid UTF-8.
+            decoded = decode_utf8_with_repair(decrypted)[0]
+        return json.loads(decoded)

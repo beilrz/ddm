@@ -65,6 +65,17 @@ class TestEncryptedFieldIsolated(TestCase):
                 self.assertNotIn(raw[:20], encrypted)
                 self.assertEqual(data, dec.decrypt(encrypted))
 
+    def test_decrypt_data_stored_with_invalid_utf8(self):
+        """
+        Data that was stored with invalid UTF-8 must not make the decryption
+        fail: Separately encoded surrogates are joined and other invalid bytes
+        are replaced.
+        """
+        enc = Encryption(secret='foo', salt='bar')
+        dec = Decryption(secret='foo', salt='bar')
+        raw = b'["emoji \xed\xa0\xbd\xed\xb8\x80", "invalid \xff"]'
+        self.assertEqual(['emoji 😀', 'invalid \ufffd'], dec.decrypt(enc.encrypt_stream([raw])))
+
     def test_encrypt_stream_short_or_empty_input(self):
         enc = Encryption(secret='foo', salt='bar')
         dec = Decryption(secret='foo', salt='bar')
