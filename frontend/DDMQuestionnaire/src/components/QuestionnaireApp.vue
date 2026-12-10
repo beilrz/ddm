@@ -18,7 +18,7 @@
 import { useI18n } from 'vue-i18n';
 const { t, locale } = useI18n();
 
-import { ref, watch } from 'vue';
+import { onMounted, ref, watch } from 'vue';
 import { useFilterEngine } from '@questionnaire/composables/useFilterEngine';
 import { usePageNavigation } from '@questionnaire/composables/usePageNavigation';
 import { useScrollHandler } from '@questionnaire/composables/useScrollHandler';
@@ -66,6 +66,15 @@ const { scrollToTop } = useScrollHandler(questionnaireRoot)
 
 watch(lastPageSubmitted, (submitted) => {
   if (submitted) submitData();
+});
+
+// The questionnaire is rendered inside an HTML form. Pressing enter in a text
+// input would make the browser submit this form directly, without the
+// responses that are only added in submitData(). The participant would be
+// forwarded to the next step and all responses would be lost.
+onMounted(() => {
+  const form = questionnaireRoot.value?.closest('form');
+  form?.addEventListener('submit', (event) => event.preventDefault());
 });
 
 // Component accessibility in template.
