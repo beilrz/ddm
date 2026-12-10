@@ -129,6 +129,7 @@ const filterConfigAsString = JSON.stringify(
     "question-4": []
   }
 );
+const staticVariables = "{}"
 const actionUrl = "https://some.url"
 const language = "en"
 
@@ -144,6 +145,7 @@ describe("QuestionnaireApp", () => {
     props: {
       questionnaireConfigAsString: questionnaireConfigAsString,
       filterConfigAsString: filterConfigAsString,
+      staticVariables: staticVariables,
       actionUrl: actionUrl,
       language: language
     }
@@ -206,4 +208,41 @@ describe("QuestionnaireApp", () => {
     expect(wrapper.find("[data-question-id=question-4]").element.style.display).not.toBe('none');
   })
 
+})
+
+describe("QuestionnaireApp inside a form", () => {
+  beforeAll(() => {
+    document.documentElement.scrollTo = vi.fn();
+  });
+
+  it("prevents the native submission of the surrounding form", () => {
+    // Pressing enter in a text input makes the browser submit the form that
+    // surrounds the questionnaire. This would skip submitData() and the
+    // responses would be lost.
+    const form = document.createElement("form");
+    const mountPoint = document.createElement("div");
+    form.appendChild(mountPoint);
+    document.body.appendChild(form);
+
+    const wrapper = mount(QuestionnaireApp, {
+      attachTo: mountPoint,
+      global: {
+        plugins: [i18n]
+      },
+      props: {
+        questionnaireConfigAsString: questionnaireConfigAsString,
+        filterConfigAsString: filterConfigAsString,
+        staticVariables: staticVariables,
+        actionUrl: actionUrl,
+        language: language
+      }
+    });
+
+    const submitEvent = new Event("submit", { bubbles: true, cancelable: true });
+    form.dispatchEvent(submitEvent);
+    expect(submitEvent.defaultPrevented).toBe(true);
+
+    wrapper.unmount();
+    form.remove();
+  })
 })
