@@ -1,6 +1,7 @@
 import io
 import json
 import zipfile
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.sessions.middleware import SessionMiddleware
@@ -341,6 +342,125 @@ class TestDonationView(ParticipationFlowBaseTestCase):
         donation_count_after = DataDonation.objects.count()
         self.assertEqual(exceptions_count_before, exceptions_count_after)
         self.assertEqual(donation_count_before + 1, donation_count_after)
+
+    @staticmethod
+    def get_zip_file_with_data_files(manifest, data_files):
+        """
+        Creates a zip file as sent by the uploader application:
+        'data_donation.json' plus one file per blueprint holding the extracted
+        data. data_files maps file names to their content as bytes.
+        """
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            zip_file.writestr('data_donation.json', json.dumps(manifest).encode('utf-8'))
+            for file_name, content in data_files.items():
+                zip_file.writestr(file_name, content)
+        zip_buffer.seek(0)
+        return zip_buffer
+
+    def get_last_donation_data(self):
+        donation = DataDonation.objects.order_by('pk').last()
+        return donation.get_decrypted_data(
+            self.project_base.secret_key, self.project_base.get_salt())
+
+    def test_process_uploads_valid_post_data_with_data_file(self):
+        view = self.initialize_view()
+        extracted_data = [{'a': 'some text ä😀', 'b': i} for i in range(200)]
+        manifest = {f'{self.blueprint.pk}': {'consent': True, 'status': 'success'}}
+        data_files = {
+            f'blueprint_{self.blueprint.pk}.json':
+                json.dumps(extracted_data, ensure_ascii=False).encode('utf-8')
+        }
+        files = {'post_data': self.get_zip_file_with_data_files(manifest, data_files)}
+
+        exceptions_count_before = ExceptionLogEntry.objects.count()
+        donation_count_before = DataDonation.objects.count()
+        view.process_uploads(files)
+        self.assertEqual(exceptions_count_before, ExceptionLogEntry.objects.count())
+        self.assertEqual(donation_count_before + 1, DataDonation.objects.count())
+
+        donation = DataDonation.objects.order_by('pk').last()
+        self.assertEqual(donation.blueprint, self.blueprint)
+        self.assertTrue(donation.consent)
+        self.assertEqual(donation.status, 'success')
+        self.assertEqual(self.get_last_donation_data(), extracted_data)
+
+    def test_process_uploads_data_file_is_read_in_multiple_chunks(self):
+        view = self.initialize_view()
+        extracted_data = [{'a': 'some text ä😀', 'b': i} for i in range(20)]
+        manifest = {f'{self.blueprint.pk}': {'consent': True, 'status': 'success'}}
+        data_files = {
+            f'blueprint_{self.blueprint.pk}.json':
+                json.dumps(extracted_data, ensure_ascii=False).encode('utf-8')
+        }
+        files = {'post_data': self.get_zip_file_with_data_files(manifest, data_files)}
+
+        exceptions_count_before = ExceptionLogEntry.objects.count()
+        # A chunk size of 5 bytes splits multibyte characters across chunks.
+        with patch('ddm.participation.views.ENCRYPTION_CHUNK_SIZE', 5):
+            view.process_uploads(files)
+        self.assertEqual(exceptions_count_before, ExceptionLogEntry.objects.count())
+        self.assertEqual(self.get_last_donation_data(), extracted_data)
+
+    def test_process_uploads_empty_data_file(self):
+        view = self.initialize_view()
+        manifest = {f'{self.blueprint.pk}': {'consent': False, 'status': 'success'}}
+        data_files = {f'blueprint_{self.blueprint.pk}.json': b'[]'}
+        files = {'post_data': self.get_zip_file_with_data_files(manifest, data_files)}
+
+        donation_count_before = DataDonation.objects.count()
+        view.process_uploads(files)
+        self.assertEqual(donation_count_before + 1, DataDonation.objects.count())
+        self.assertFalse(DataDonation.objects.order_by('pk').last().consent)
+        self.assertEqual(self.get_last_donation_data(), [])
+
+    def test_process_uploads_missing_data_file(self):
+        view = self.initialize_view()
+        manifest = {f'{self.blueprint.pk}': {'consent': True, 'status': 'success'}}
+        files = {'post_data': self.get_zip_file_with_data_files(manifest, {})}
+
+        exceptions_count_before = ExceptionLogEntry.objects.count()
+        donation_count_before = DataDonation.objects.count()
+        view.process_uploads(files)
+        last_exception = ExceptionLogEntry.objects.order_by('date').last()
+        self.assertEqual(exceptions_count_before + 1, ExceptionLogEntry.objects.count())
+        self.assertEqual(donation_count_before, DataDonation.objects.count())
+        self.assertIn(f'"blueprint_{self.blueprint.pk}.json" is not in namelist',
+                      last_exception.message)
+
+    def test_process_uploads_invalid_data_file(self):
+        invalid_contents = {
+            'invalid utf-8': b'["some data \xff"]',
+            'truncated utf-8': '["some data ä"]'.encode('utf-8')[:-3],
+            'not an array': b'{"some": "data"}',
+            'empty': b'',
+        }
+        manifest = {f'{self.blueprint.pk}': {'consent': True, 'status': 'success'}}
+        for case, content in invalid_contents.items():
+            with self.subTest(case=case):
+                view = self.initialize_view()
+                data_files = {f'blueprint_{self.blueprint.pk}.json': content}
+                files = {'post_data': self.get_zip_file_with_data_files(manifest, data_files)}
+
+                exceptions_count_before = ExceptionLogEntry.objects.count()
+                donation_count_before = DataDonation.objects.count()
+                view.process_uploads(files)
+                last_exception = ExceptionLogEntry.objects.order_by('date').last()
+                self.assertEqual(exceptions_count_before + 1, ExceptionLogEntry.objects.count())
+                self.assertEqual(donation_count_before, DataDonation.objects.count())
+                self.assertIn('could not be read', last_exception.message)
+
+    def test_process_uploads_data_file_with_missing_information(self):
+        view = self.initialize_view()
+        manifest = {f'{self.blueprint.pk}': {'consent': True}}
+        data_files = {f'blueprint_{self.blueprint.pk}.json': b'["some data"]'}
+        files = {'post_data': self.get_zip_file_with_data_files(manifest, data_files)}
+
+        donation_count_before = DataDonation.objects.count()
+        view.process_uploads(files)
+        last_exception = ExceptionLogEntry.objects.order_by('date').last()
+        self.assertEqual(donation_count_before, DataDonation.objects.count())
+        self.assertIn('Donation validation failed', last_exception.message)
 
     def test_project_inactive_redirects_to_info_page(self):
         self.project_base.active = False

@@ -44,6 +44,24 @@ class DataDonationSerializer(SerializerDecryptionMixin, serializers.ModelSeriali
         ]
 
 
+class DataDonationStatusSerializer(serializers.ModelSerializer):
+    """
+    Serializes a data donation without its (encrypted) data payload.
+    Used when only the donation status/metadata is of interest.
+    """
+    participant = serializers.CharField(source='participant.external_id')
+    time_submitted = serializers.DateTimeField(format='iso-8601')
+
+    class Meta:
+        model = DataDonation
+        fields = [
+            'participant',
+            'time_submitted',
+            'status',
+            'consent',
+        ]
+
+
 def is_flat_dict(d: dict) -> bool:
     """Checks that none of the dictionary values are a dict or a list."""
     return all(not isinstance(v, (dict, list)) for v in d.values())

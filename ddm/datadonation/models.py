@@ -218,9 +218,20 @@ class DonationBlueprint(models.Model):
                 fields.add(r.field)
         return list(fields)
 
-    def process_donation(self, data, participant):
-        if self.validate_donation(data):
-            self.create_donation(data, participant)
+    def process_donation(self, data, participant, encrypted_data=None):
+        """
+        Validates the donation information received for this blueprint and
+        saves it as a DataDonation.
+
+        Args:
+            data (dict): Holds the keys 'consent' and 'status'. Must also hold
+                the key 'extractedData', unless encrypted_data is provided.
+            participant (Participant): The donating participant.
+            encrypted_data (bytes): The extracted data, already encrypted with
+                Encryption.encrypt_stream(). If provided, it is stored as is.
+        """
+        if self.validate_donation(data, expect_extracted_data=encrypted_data is None):
+            self.create_donation(data, participant, encrypted_data)
         else:
             msg = ('Data Donation Processing Exception: Donation validation '
                    f'failed for blueprint {self.pk}')
@@ -232,9 +243,12 @@ class DonationBlueprint(models.Model):
             )
         return
 
-    def validate_donation(self, data):
+    def validate_donation(self, data, expect_extracted_data=True):
         # Check if all expected fields are in response.
         response_fields = ['consent', 'extractedData', 'status']
+        if not expect_extracted_data:
+            response_fields.remove('extractedData')
+
         if not all(k in data for k in response_fields):
             msg = ('Data Donation Processing Exception: Donation data for '
                    f'Donation Blueprint {self.pk} does not contain the '
@@ -250,14 +264,16 @@ class DonationBlueprint(models.Model):
 
         return True
 
-    def create_donation(self, data, participant):
+    def create_donation(self, data, participant, encrypted_data=None):
+        # Data that is already encrypted is passed on as bytes, which
+        # ModelWithEncryptedData.save() stores without encrypting it again.
         DataDonation.objects.create(
             project=self.project,
             blueprint=self,
             participant=participant,
             consent=data['consent'],
             status=data['status'],
-            data=data['extractedData']
+            data=data['extractedData'] if encrypted_data is None else encrypted_data
         )
         return
 

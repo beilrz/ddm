@@ -202,7 +202,12 @@ Host: <hostname>
 
 === Donations API
 
-Description:: Retrieve data donations for a given donation project.
+Description:: Retrieve data donations for a given donation project. By default, only the donation metadata
+(participant, submission time, status, consent) is returned. To also retrieve the donated data, add
+`include_data=true` to the URL parameters.
++
+NOTE: Earlier versions always included the donated data. Scripts that rely on the `data` field must now pass
+`include_data=true` (e.g., `/api/project/<project URL ID>/donations?participants=id1,id2&include_data=true`).
 
 URL:: /api/project/`project URL ID`/donations
 
@@ -228,6 +233,13 @@ Request::
 |No
 |A comma-separated list of _Blueprint IDs_ for which the donations should be returned. If not specified, donations
 for all blueprints associated with the project are returned.
+
+|`include_data`
+|string
+|No
+|If set to `true`, the donated data is included for each donation (field `data`). Defaults to `false`, in which
+case only the donation metadata (participant, submission time, status, consent) is returned. Omitting the data
+makes requests considerably faster and lighter, e.g., when you only want to check which participants have donated.
 |===
 +
 *Headers:*
@@ -255,7 +267,7 @@ Response::
          "donations": [
             {
                "participant": <string - participant id>,
-               "data": <list - holding extracted datapoints>,
+               "data": <list - holding extracted datapoints; only present if include_data=true>,
                "time_submitted": <string - datetime as iso string>,
                "status": <string - information on donation status>,
                "consent": <boolean - whether participant has consented to the donation>

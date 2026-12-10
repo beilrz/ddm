@@ -4,6 +4,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from ddm.datadonation.models import DonationInstruction, FileUploader, DonationBlueprint, DataDonation, ProcessingRule
+from ddm.encryption.models import Encryption
 from ddm.logging.models import ExceptionLogEntry
 from ddm.participation.models import Participant
 from ddm.projects.models import DonationProject, ResearchProfile
@@ -174,6 +175,35 @@ class TestDonationBlueprintModel(TestCase):
         self.blueprint.process_donation(data, self.participant)
         n_donations_post = DataDonation.objects.count()
         self.assertEqual(n_donations_post - n_donations_pre, 1)
+
+    def test_validate_donation_without_extracted_data(self):
+        data = {
+            'consent': True,
+            'status': 'success'
+        }
+        self.assertFalse(self.blueprint.validate_donation(data))
+        self.assertTrue(self.blueprint.validate_donation(data, expect_extracted_data=False))
+        self.assertFalse(self.blueprint.validate_donation({'consent': True}, expect_extracted_data=False))
+
+    def test_process_donation_with_encrypted_data(self):
+        data = {
+            'consent': True,
+            'status': 'success'
+        }
+        project = self.blueprint.project
+        extracted_data = [{'some': 'data'}, {'some': 'more data'}]
+        encrypted_data = Encryption(public=project.public_key).encrypt(extracted_data)
+
+        n_donations_pre = DataDonation.objects.count()
+        self.blueprint.process_donation(data, self.participant, encrypted_data=encrypted_data)
+        self.assertEqual(DataDonation.objects.count() - n_donations_pre, 1)
+
+        donation = DataDonation.objects.get(blueprint=self.blueprint, participant=self.participant)
+        self.assertEqual(bytes(donation.data), encrypted_data)
+        self.assertEqual(
+            donation.get_decrypted_data(project.secret_key, project.get_salt()),
+            extracted_data
+        )
 
     def test_process_donation_case_invalid(self):
         data = {
