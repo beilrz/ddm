@@ -10,6 +10,20 @@ import {
 import { PostData } from '@uploader/types/PostData';
 import { UploaderOutcome } from '@uploader/types/UploaderOutcome';
 
+// In the jsdom test environment, TextEncoder returns a Uint8Array of another
+// realm, which JSZip does not recognize as a Uint8Array. Copy the result of
+// the native encoder to a Uint8Array of the realm the tests are executed in.
+const NativeTextEncoder = TextEncoder;
+class RealmSafeTextEncoder {
+  encode(input?: string): Uint8Array {
+    return new Uint8Array(new NativeTextEncoder().encode(input));
+  }
+}
+
+beforeEach(() => {
+  vi.stubGlobal('TextEncoder', RealmSafeTextEncoder);
+});
+
 async function readZip(blob: Blob): Promise<Record<string, any>> {
   const zip = await JSZip.loadAsync(blob);
   const content: Record<string, any> = {};
@@ -35,6 +49,26 @@ describe('createDonationZip', () => {
     });
     expect(content[getBlueprintDataFilename(1)]).toEqual([{ name: 'Alice' }, { name: 'Zoë 😀' }]);
     expect(content[getBlueprintDataFilename(2)]).toEqual([]);
+  });
+
+  it('encodes characters outside the BMP as valid UTF-8 wherever they are located', async () => {
+    // JSZip encodes strings in chunks of 16384 characters. An emoji whose two
+    // surrogates are separated by a chunk boundary must not be corrupted.
+    const chunkSize = 16384;
+    for (const offset of [0, 1, 2, 3]) {
+      const text = 'x'.repeat(chunkSize - 10 + offset) + '😀 ä'.repeat(3 * chunkSize);
+      const postData: PostData = {
+        1: { consent: true, extractedData: [{ text: text }], status: 'success' }
+      };
+
+      const zip = await JSZip.loadAsync(await createDonationZip(postData));
+      const bytes = await zip.file(getBlueprintDataFilename(1)).async('uint8array');
+
+      const expected = new NativeTextEncoder().encode(JSON.stringify([{ text: text }]));
+      expect(bytes.length).toEqual(expected.length);
+      const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      expect(JSON.parse(decoded)).toEqual([{ text: text }]);
+    }
   });
 
   it('does not include extracted data in the manifest', async () => {

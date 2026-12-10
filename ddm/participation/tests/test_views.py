@@ -430,7 +430,6 @@ class TestDonationView(ParticipationFlowBaseTestCase):
 
     def test_process_uploads_invalid_data_file(self):
         invalid_contents = {
-            'invalid utf-8': b'["some data \xff"]',
             'truncated utf-8': '["some data ä"]'.encode('utf-8')[:-3],
             'not an array': b'{"some": "data"}',
             'empty': b'',
@@ -449,6 +448,91 @@ class TestDonationView(ParticipationFlowBaseTestCase):
                 self.assertEqual(exceptions_count_before + 1, ExceptionLogEntry.objects.count())
                 self.assertEqual(donation_count_before, DataDonation.objects.count())
                 self.assertIn('could not be read', last_exception.message)
+
+    @staticmethod
+    def encode_with_separate_surrogates(text):
+        """
+        Encodes characters outside the Basic Multilingual Plane as two
+        separately encoded surrogates. This is what JSZip does in the browser
+        when one of its chunk boundaries falls between the two surrogates.
+        """
+        encoded = b''
+        for char in text:
+            if ord(char) < 0x10000:
+                encoded += char.encode('utf-8')
+            else:
+                utf16 = char.encode('utf-16-be')
+                for surrogate in (utf16[:2], utf16[2:]):
+                    encoded += chr(int.from_bytes(surrogate, 'big')).encode('utf-8', 'surrogatepass')
+        return encoded
+
+    def test_process_uploads_data_file_with_separately_encoded_surrogates(self):
+        extracted_data = [{'a': 'Zürich café 😀 日本語', 'b': i} for i in range(50)]
+        content = self.encode_with_separate_surrogates(json.dumps(extracted_data, ensure_ascii=False))
+        with self.assertRaises(UnicodeDecodeError):
+            content.decode('utf-8')
+
+        manifest = {f'{self.blueprint.pk}': {'consent': True, 'status': 'success'}}
+        data_files = {f'blueprint_{self.blueprint.pk}.json': content}
+        # A chunk size of 5 bytes also splits the surrogates across chunks.
+        for chunk_size in [5, 3 * 1024 * 1024]:
+            with self.subTest(chunk_size=chunk_size):
+                view = self.initialize_view()
+                files = {'post_data': self.get_zip_file_with_data_files(manifest, data_files)}
+                exceptions_count_before = ExceptionLogEntry.objects.count()
+                donation_count_before = DataDonation.objects.count()
+                with patch('ddm.participation.views.ENCRYPTION_CHUNK_SIZE', chunk_size):
+                    view.process_uploads(files)
+                self.assertEqual(exceptions_count_before, ExceptionLogEntry.objects.count())
+                self.assertEqual(donation_count_before + 1, DataDonation.objects.count())
+                self.assertEqual(self.get_last_donation_data(), extracted_data)
+
+    def test_process_uploads_data_file_with_invalid_utf8_is_stored(self):
+        view = self.initialize_view()
+        manifest = {f'{self.blueprint.pk}': {'consent': True, 'status': 'success'}}
+        data_files = {f'blueprint_{self.blueprint.pk}.json': b'["some data \xff", "more \xed\xa0\xbd data"]'}
+        files = {'post_data': self.get_zip_file_with_data_files(manifest, data_files)}
+
+        exceptions_count_before = ExceptionLogEntry.objects.count()
+        donation_count_before = DataDonation.objects.count()
+        view.process_uploads(files)
+        last_exception = ExceptionLogEntry.objects.order_by('date').last()
+        self.assertEqual(exceptions_count_before + 1, ExceptionLogEntry.objects.count())
+        self.assertIn('contained invalid UTF-8 data', last_exception.message)
+        self.assertEqual(donation_count_before + 1, DataDonation.objects.count())
+        self.assertEqual(self.get_last_donation_data(), ['some data \ufffd', 'more \ufffd data'])
+
+    def test_process_uploads_previous_layout_with_separately_encoded_surrogates(self):
+        view = self.initialize_view()
+        extracted_data = [{'a': 'Zürich café 😀 日本語', 'b': 1}]
+        post_data = {f'{self.blueprint.pk}': {
+            'consent': True, 'extractedData': extracted_data, 'status': 'success'}}
+        content = self.encode_with_separate_surrogates(json.dumps(post_data, ensure_ascii=False))
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            zip_file.writestr('data_donation.json', content)
+        zip_buffer.seek(0)
+
+        exceptions_count_before = ExceptionLogEntry.objects.count()
+        donation_count_before = DataDonation.objects.count()
+        view.process_uploads({'post_data': zip_buffer})
+        self.assertEqual(exceptions_count_before, ExceptionLogEntry.objects.count())
+        self.assertEqual(donation_count_before + 1, DataDonation.objects.count())
+        self.assertEqual(self.get_last_donation_data(), extracted_data)
+
+    def test_process_uploads_previous_layout_falls_back_to_latin1(self):
+        view = self.initialize_view()
+        post_data = {f'{self.blueprint.pk}': {
+            'consent': True, 'extractedData': [{'a': 'Zürich'}], 'status': 'success'}}
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            zip_file.writestr('data_donation.json', json.dumps(post_data, ensure_ascii=False).encode('latin-1'))
+        zip_buffer.seek(0)
+
+        donation_count_before = DataDonation.objects.count()
+        view.process_uploads({'post_data': zip_buffer})
+        self.assertEqual(donation_count_before + 1, DataDonation.objects.count())
+        self.assertEqual(self.get_last_donation_data(), [{'a': 'Zürich'}])
 
     def test_process_uploads_data_file_with_missing_information(self):
         view = self.initialize_view()
