@@ -195,7 +195,9 @@ def create_questionnaire_config(project: DonationProject,
             q_config.append(question.get_config(participant))
         else:
             try:
-                donation = DataDonation.objects.get(
+                # Only consent and status are needed, not the (potentially
+                # large) donated data.
+                donation = DataDonation.objects.defer('data').get(
                     blueprint=question.blueprint,
                     participant=participant
                 )

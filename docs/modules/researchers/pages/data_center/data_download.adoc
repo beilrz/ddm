@@ -79,6 +79,14 @@ Next, you can download the data donations for each participant through the donat
 
 [NOTE]
 ====
+The download is created while it is being downloaded, so your browser cannot show its total size in advance.
+If the data of a donation is corrupted (i.e., it fails the integrity check of the encryption), the download is
+aborted: your browser reports it as failed, the incomplete file cannot be opened, and the failure is recorded in the
+xref:researchers:data_center/project_logs.adoc[project logs].
+====
+
+[NOTE]
+====
 For larger donation projects where you collect data donations from many participants,
 it may be more convenient to download the data donations through the API (see below).
 ====

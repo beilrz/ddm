@@ -13,12 +13,13 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ddm.apis.serializers import (
-    DataDonationSerializer, DataDonationStatusSerializer, ResponseSerializer, ParticipantSerializer,
+    DataDonationStatusSerializer, ResponseSerializer, ParticipantSerializer,
     ResponseSerializerWithSnapshot, ProjectSerializer
 )
 from ddm.auth.models import ProjectTokenAuthenticator
 from ddm.auth.utils import user_has_project_access
 from ddm.datadonation.models import DataDonation
+from ddm.datadonation.streaming import iter_serialized_donation, to_json
 from ddm.encryption.models import Decryption
 from ddm.logging.models import EventLogEntry
 from ddm.participation.models import Participant
@@ -140,6 +141,10 @@ class ProjectDonationsListView(ListAPIView, DDMAPIMixin):
         (e.g. ?include_data=true). Defaults to false, in which case only the
         donation metadata (participant, time_submitted, status, consent) is
         returned and the donated data is neither loaded nor decrypted.
+        With include_data, the response is streamed: the donated data is read
+        and decrypted while it is sent, and if the data of a donation fails
+        the integrity check, sending is aborted (the response body is then
+        incomplete and not valid JSON).
 
     Error Responses:
     - 400 Bad Request: If there's an issue with the input data.
@@ -181,13 +186,12 @@ class ProjectDonationsListView(ListAPIView, DDMAPIMixin):
         param = self.request.query_params.get('include_data', 'false')
         return param.strip().lower() in ('true', '1', 'yes')
 
-    def get_donations(self, blueprint, participants, include_data=True):
-        donations = blueprint.datadonation_set.filter(
-            participant__in=participants).select_related('participant')
-        if not include_data:
-            # Do not load the (potentially large) data payload from the db.
-            donations = donations.defer('data')
-        return donations
+    def get_donations(self, blueprint, participants):
+        # The (potentially large) data payload is never loaded with the
+        # donations; if requested, it is read in pieces while it is sent.
+        return blueprint.datadonation_set.filter(
+            participant__in=participants
+        ).select_related('participant').defer('data').order_by('pk')
 
     def get_metadata(self, project):
         return
@@ -201,34 +205,51 @@ class ProjectDonationsListView(ListAPIView, DDMAPIMixin):
         participants = self.get_participants(self.project)
         blueprints = self.get_blueprints(self.project)
 
+        self.create_event_log(
+            descr='API access: Donations retrieved.',
+            msg='The donation data was accessed through the API.'
+        )
+
+        if self.include_data():
+            decryptor = Decryption(self.project.secret_key, self.project.get_salt())
+            return StreamingHttpResponse(
+                self.iter_response_json(blueprints, participants, decryptor),
+                content_type='application/json'
+            )
+
         response = {
             'blueprints': {},
             'metadata': {
                 'n_blueprints': len(blueprints)
             }
         }
-
-        include_data = self.include_data()
-        if include_data:
-            decryptor = Decryption(self.project.secret_key, self.project.get_salt())
-
         for blueprint in blueprints:
-            donations = self.get_donations(blueprint, participants, include_data)
-            if include_data:
-                serialized = DataDonationSerializer(
-                    donations, many=True, decryptor=decryptor).data
-            else:
-                serialized = DataDonationStatusSerializer(donations, many=True).data
+            donations = self.get_donations(blueprint, participants)
             response['blueprints'][f'{blueprint.pk}'] = {
                 'blueprint_name': blueprint.name,
-                'donations': serialized
+                'donations': DataDonationStatusSerializer(donations, many=True).data
             }
-
-        self.create_event_log(
-            descr='API access: Donations retrieved.',
-            msg='The donation data was accessed through the API.'
-        )
         return Response(response)
+
+    def iter_response_json(self, blueprints, participants, decryptor):
+        """
+        Yields the response including the donated data in chunks. The response
+        has the same structure as the one without data, with each donation
+        serialized as by DataDonationSerializer.
+        """
+        n_blueprints = len(blueprints)
+        yield b'{"blueprints":{'
+        for i, blueprint in enumerate(blueprints):
+            yield ((',' if i else '')
+                   + f'{to_json(str(blueprint.pk))}:{{'
+                   + f'"blueprint_name":{to_json(blueprint.name)},'
+                   + '"donations":[').encode('utf-8')
+            for j, donation in enumerate(self.get_donations(blueprint, participants)):
+                if j:
+                    yield b','
+                yield from iter_serialized_donation(donation, decryptor)
+            yield b']}'
+        yield ('},"metadata":' + to_json({'n_blueprints': n_blueprints}) + '}').encode('utf-8')
 
 
 class ResponsesApiView(ListAPIView, DDMAPIMixin):
@@ -546,7 +567,8 @@ class DownloadProjectDetailsView(APIView, DDMAPIMixin):
         return self.project.donationblueprint_set.all()
 
     def get_donations(self, participant):
-        return participant.datadonation_set.all()
+        # Only the donation metadata is needed, not the (large) data payload.
+        return participant.datadonation_set.defer('data')
 
     def get_csv_header(self, blueprints):
         participant_header = self.get_participant_header()

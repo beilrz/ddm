@@ -111,3 +111,24 @@ def decode_utf8_with_repair(data, replace_invalid=True):
     repairer = Utf8Repairer(replace_invalid=replace_invalid)
     text = repairer.decode(data, final=True)
     return text, repairer.lossy
+
+
+def repair_utf8_chunks(chunks, repairer=None):
+    """
+    Yields UTF-8 encoded chunks of data with invalid sequences repaired (see
+    Utf8Repairer). Chunk boundaries may fall within a character.
+
+    Args:
+        chunks: An iterable of bytes-like objects.
+        repairer (Utf8Repairer): Optional; can be passed to check afterwards
+            whether anything had to be repaired.
+    """
+    if repairer is None:
+        repairer = Utf8Repairer()
+    for chunk in chunks:
+        text = repairer.decode(chunk)
+        if text:
+            yield text.encode('utf-8')
+    text = repairer.decode(b'', final=True)
+    if text:
+        yield text.encode('utf-8')

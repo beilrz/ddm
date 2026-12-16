@@ -1,5 +1,11 @@
+from unittest import mock
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from django.utils import timezone
+
+from ddm.datadonation.models import DataDonation, DonationBlueprint
+from ddm.participation.models import Participant
 
 from ddm.projects.models import DonationProject, ResearchProfile
 from ddm.questionnaire.models import (
@@ -407,3 +413,48 @@ class FilterConditionModelTest(TestCase):
         config_id = self.filter_target_item.get_target_config_id()
         expected_id = f'{FilterSourceTypes.QUESTION_ITEM}-{self.item.pk}'
         self.assertEqual(config_id, expected_id)
+
+
+class TestRenderConfigContent(TestQuestionModelsBaseCase):
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.blueprint = DonationBlueprint.objects.create(
+            project=cls.project, name='Blueprint', expected_fields='"a"')
+        cls.participant = Participant.objects.create(
+            project=cls.project, start_time=timezone.now())
+        DataDonation.objects.create(
+            project=cls.project, blueprint=cls.blueprint,
+            participant=cls.participant, consent=True, status='success',
+            data=[{'title': 'first title'}, {'title': 'second title'}])
+
+    def render(self, text, item_label=''):
+        question = OpenQuestion.objects.create(
+            project=self.project, blueprint=self.blueprint, name='Question',
+            variable_name=f'var_{OpenQuestion.objects.count()}', text=text)
+        config = {
+            'text': question.text,
+            'items': [{'label': item_label, 'label_alt': ''}],
+        }
+        return question.render_config_content(config, self.participant)
+
+    def test_donated_data_is_not_read_if_not_referenced(self):
+        with mock.patch.object(DataDonation, 'get_decrypted_data') as decrypt:
+            config = self.render('How do you feel about your data?')
+        decrypt.assert_not_called()
+        self.assertEqual('How do you feel about your data?', config['text'])
+
+    def test_donated_data_is_rendered_if_referenced(self):
+        config = self.render(
+            'Last: {{ donated_data.0.title }} ({{ donated_data|length }} entries)')
+        self.assertEqual('Last: first title (2 entries)', config['text'])
+
+    def test_donated_data_referenced_in_item_label(self):
+        config = self.render(
+            'Question', item_label='{% for e in donated_data %}{{ e.title }};{% endfor %}')
+        self.assertEqual('first title;second title;', config['items'][0]['label'])
+
+    def test_donated_data_is_read_in_pieces(self):
+        with mock.patch('ddm.encryption.models.STORED_DATA_PIECE_SIZE', 16):
+            config = self.render('{{ donated_data.1.title }}')
+        self.assertEqual('second title', config['text'])

@@ -208,6 +208,13 @@ Description:: Retrieve data donations for a given donation project. By default, 
 +
 NOTE: Earlier versions always included the donated data. Scripts that rely on the `data` field must now pass
 `include_data=true` (e.g., `/api/project/<project URL ID>/donations?participants=id1,id2&include_data=true`).
++
+NOTE: With `include_data=true`, the response is streamed: the donated data is read and decrypted while the response
+is being sent, so that donations of any size can be retrieved without being held in the server's memory. The
+response therefore has no `Content-Length` header. The integrity of a donation's data (verified by the encryption)
+can only be confirmed once all of it has been sent: if the data of a donation turns out to be corrupted, sending is
+aborted. The response then ends prematurely, is not valid JSON, and the failure is recorded in the project's
+exception log. Only use a response that could be parsed completely.
 
 URL:: /api/project/`project URL ID`/donations
 
