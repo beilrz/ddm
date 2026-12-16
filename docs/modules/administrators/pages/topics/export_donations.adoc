@@ -1,0 +1,80 @@
+= Exporting Donations and Backups
+:!toc:
+:icons: font
+:stem: latexmath
+:last-update-label!:
+:favicon: ddl_favicon_black.svg
+:showtitle!:
+:page-pagination:
+
+== Exporting the Donated Data of a Project
+
+The management command `export_donations` writes the decrypted donated data of a project to a directory, e.g., to
+archive the data at the end of a study:
+
+[source]
+----
+python manage.py export_donations <project URL ID> <output directory>
+----
+
+The _project URL ID_ is the ID used in the project's URLs (e.g., `KPHn7aw7`). The output directory must not exist or
+must be empty. For super secret projects, the command asks for the project secret.
+
+The command creates the following files:
+
+[%header,cols="1,3"]
+|===
+|File
+|Content
+
+|`data/<participant ID>/donation_<donation ID>_blueprint_<blueprint ID>.json`
+|The donated data (the data extracted for the blueprint) as it was donated, one file per donation.
+
+|`donations.csv`
+|One row per donation with the participant ID, the blueprint ID and name, the submission time, status and consent,
+the exported file, its size and SHA-256 checksum, and an error message if the donation could not be exported.
+
+|`SHA256SUMS`
+|The checksums of all exported files. The files can be verified at any time, e.g., after copying the export, with
+`sha256sum -c SHA256SUMS` (run in the output directory).
+|===
+
+Donations are read from the database in pieces and written while they are decrypted, so that donations of any size
+can be exported without holding them in memory. Each donation is checked for integrity (by the encryption) while it is
+exported. A donation that fails this check is not written (its error is listed in `donations.csv`), the other
+donations are exported nonetheless, and the command ends with an error.
+
+[WARNING]
+====
+The export contains the donated data unencrypted. Store it as securely as the data requires and delete it when it is
+no longer needed.
+====
+
+If DDM runs in a container, run the command inside the container and copy the output directory out of it afterwards
+(e.g., with `docker exec`/`docker cp` or `kubectl exec`/`kubectl cp`).
+
+
+== Backing Up a PostgreSQL Database
+
+`pg_dump` cannot dump a table that contains a value larger than 512 MiB, because it transfers `bytea` values as hex
+text, which then exceeds PostgreSQL's limit of 1 GiB per value. It fails with
+`ERROR: invalid memory alloc request size`. DDM stores each donation in one value, and the stored (encrypted)
+data is about 4/3 the size of the donated data: this affects donations larger than about 384 MiB.
+
+To check whether a database contains such donations, run:
+
+[source,sql]
+----
+SELECT id, participant_id, octet_length(data) / 1048576 AS stored_mib
+FROM ddm_datadonation_datadonation
+WHERE octet_length(data) > 512 * 1048576;
+----
+
+If it does, either
+
+- create a physical backup of the database (e.g., a volume snapshot or `pg_basebackup`), which is not affected by this
+  limit, or
+- export the donated data with `export_donations` (see above) and back up the rest of the database with
+  `pg_dump --exclude-table-data=ddm_datadonation_datadonation`.
+
+DDM itself reads donations in pieces and is not affected by this limit.

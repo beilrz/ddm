@@ -1,9 +1,18 @@
+import io
+import json
+import zipfile
+from unittest import mock
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings, Client
+from django.http import StreamingHttpResponse
 from django.urls import reverse
+from django.utils.timezone import localtime
 from django.utils import timezone
 
 from ddm.datadonation.models import DonationBlueprint, FileUploader, DataDonation
+from ddm.datadonation.tests.helpers import alter_stored_data, consume_streaming_response
+from ddm.logging.models import ExceptionLogEntry
 from ddm.participation.models import Participant
 
 from ddm.projects.models import ResearchProfile, DonationProject
@@ -357,3 +366,83 @@ class TestAPIs(TestCase):
 
         post_response = self.client.post(url, {'secret': 'secret_key'})
         self.assertRedirects(post_response, reverse('ddm_login'))
+
+
+    def download(self, project, participant, data=None):
+        url = reverse(
+            'ddm_datadonation:download_donation',
+            args=[project.url_id, participant.external_id]
+        )
+        return self.client.post(url, data or {})
+
+    def expected_download(self, donation, data):
+        return [{
+            'blueprint_id': donation.blueprint.pk,
+            'blueprint_name': donation.blueprint.name,
+            'donation': {
+                'participant': donation.participant.external_id,
+                'data': data,
+                'time_submitted': localtime(donation.time_submitted).isoformat(),
+                'status': donation.status,
+                'consent': donation.consent,
+            }
+        }]
+
+    @staticmethod
+    def read_download(content, participant):
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            names = archive.namelist()
+            content = archive.read(names[0])
+        return names, json.loads(content)
+
+    def test_donation_download_content(self):
+        self.client.login(**self.base_creds)
+        for piece_size in [16 * 1024 * 1024, 16]:
+            with self.subTest(piece_size=piece_size), \
+                    mock.patch('ddm.encryption.models.STORED_DATA_PIECE_SIZE', piece_size):
+                response = self.download(self.project_base, self.participant_regular)
+                self.assertEqual(response.status_code, 200)
+                self.assertIsInstance(response, StreamingHttpResponse)
+                self.assertEqual(response['Content-Type'], 'application/zip')
+                content, error = consume_streaming_response(response)
+                self.assertIsNone(error)
+
+                names, data = self.read_download(content, self.participant_regular)
+                self.assertEqual(
+                    [f'ddm_{self.project_base.url_id}_donations_'
+                     f'{self.participant_regular.external_id}.json'], names)
+                self.assertEqual(
+                    self.expected_download(self.donation_regular, ['data1_pA_bpA', 'data2_pA_bpA']),
+                    data)
+
+    def test_donation_download_content_secret_project(self):
+        self.client.login(**self.base_creds)
+        response = self.download(
+            self.project_secret, self.participant_secret, {'secret': 'secret_key'})
+        content, error = consume_streaming_response(response)
+        self.assertIsNone(error)
+        self.assertEqual(
+            self.expected_download(self.donation_secret, ['data1_pA_bpB', 'data2_pA_bpB']),
+            self.read_download(content, self.participant_secret)[1])
+
+    def test_donation_download_aborted_if_integrity_check_fails(self):
+        self.client.login(**self.base_creds)
+        alter_stored_data(self.donation_regular)
+
+        response = self.download(self.project_base, self.participant_regular)
+        self.assertEqual(response.status_code, 200)
+        content, error = consume_streaming_response(response)
+
+        self.assertIsInstance(error, ValueError)
+        # The ZIP file is incomplete and cannot be opened.
+        with self.assertRaises(zipfile.BadZipFile):
+            zipfile.ZipFile(io.BytesIO(content))
+        self.assertTrue(ExceptionLogEntry.objects.filter(
+            project=self.project_base,
+            message__contains=f'donation {self.donation_regular.pk}'
+        ).exists())
+
+    def test_donation_download_of_participant_of_other_project_fails(self):
+        self.client.login(**self.base_creds)
+        response = self.download(self.project_base, self.participant_secret)
+        self.assertEqual(response.status_code, 404)

@@ -1,12 +1,16 @@
 import base64
+import binascii
 import json
+from unittest import mock
 
 from Crypto.Cipher import AES, PKCS1_OAEP
 from Crypto.PublicKey import RSA
 from Crypto.Random import get_random_bytes
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase, override_settings
+from django.db import connection
+from django.test import SimpleTestCase, TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from ddm.datadonation.models import DataDonation, DonationBlueprint
@@ -102,6 +106,78 @@ class TestEncryptedFieldIsolated(TestCase):
                 with self.subTest(raw=raw, chunk_size=chunk_size):
                     chunks = [raw[i:i + chunk_size] for i in range(0, len(raw), chunk_size)]
                     self.assertEqual(json.loads(raw), dec.decrypt(enc.encrypt_stream(chunks)))
+
+
+def split(value, size):
+    """ Splits bytes into pieces of the given size. """
+    return [value[i:i + size] for i in range(0, len(value), size)]
+
+
+def legacy_encrypt(data, secret='foo', salt='bar'):
+    """
+    Encrypts data as versions before chunked encryption did (base64 encoded
+    with line breaks).
+    """
+    session_key = get_random_bytes(16)
+    cipher_aes = AES.new(session_key, AES.MODE_EAX)
+    cipher_data, tag = cipher_aes.encrypt_and_digest(bytes(json.dumps(data), 'utf-8'))
+    public_key = Encryption.get_public_key(secret=secret, salt=salt)
+    encrypted_session_key = PKCS1_OAEP.new(RSA.importKey(public_key)).encrypt(session_key)
+    return base64.encodebytes(encrypted_session_key + cipher_aes.nonce + tag + cipher_data)
+
+
+class TestStreamDecryption(SimpleTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.enc = Encryption(secret='foo', salt='bar')
+        cls.dec = Decryption(secret='foo', salt='bar')
+        data = [{'title': f'entry {i}', 'text': 'ä😀 text'} for i in range(200)]
+        cls.raw = json.dumps(data, ensure_ascii=False).encode('utf-8')
+        cls.stored = cls.enc.encrypt_stream(split(cls.raw, 100))
+
+    def test_decrypt_stream_in_pieces_of_any_size(self):
+        for piece_size in [1, 3, 4, 7, 100, 4096, len(self.stored)]:
+            with self.subTest(piece_size=piece_size):
+                decrypted = b''.join(self.dec.decrypt_stream(split(self.stored, piece_size)))
+                self.assertEqual(self.raw, decrypted)
+
+    def test_decrypt_stream_yields_data_in_chunks(self):
+        chunks = list(self.dec.decrypt_stream(split(self.stored, 1000)))
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(self.raw, b''.join(chunks))
+
+    def test_decrypt_stream_data_encrypted_with_previous_implementation(self):
+        data = {'some_data': 'some_value', 'more_data': 200 * 'ä😀'}
+        legacy_value = legacy_encrypt(data)
+        self.assertIn(b'\n', legacy_value)
+        for piece_size in [5, 76, 77, len(legacy_value)]:
+            with self.subTest(piece_size=piece_size):
+                decrypted = b''.join(self.dec.decrypt_stream(split(legacy_value, piece_size)))
+                self.assertEqual(data, json.loads(decrypted))
+
+    def test_decrypt_stream_raises_after_last_chunk_if_data_was_altered(self):
+        payload = bytearray(binascii.a2b_base64(self.stored))
+        payload[-100] ^= 1
+        altered = binascii.b2a_base64(bytes(payload), newline=False)
+
+        chunks = []
+        with self.assertRaises(ValueError):
+            for chunk in self.dec.decrypt_stream(split(altered, 512)):
+                chunks.append(chunk)
+        # All data was passed on before the alteration was detected.
+        self.assertEqual(len(self.raw), len(b''.join(chunks)))
+
+    def test_decrypt_stream_with_wrong_key_raises(self):
+        wrong = Decryption(secret='wrong', salt='bar')
+        with self.assertRaises(ValueError):
+            list(wrong.decrypt_stream(split(self.stored, 512)))
+
+    def test_decrypt_stream_with_incomplete_data_raises(self):
+        for length in [0, 40, 400, len(self.stored) - 1]:
+            with self.subTest(length=length):
+                with self.assertRaises(ValueError):
+                    list(self.dec.decrypt_stream(split(self.stored[:length], 64)))
 
 
 @override_settings(DDM_SETTINGS={'EMAIL_PERMISSION_CHECK':  r'.*(\.|@)mail\.com$', })
@@ -248,3 +324,68 @@ class TestModelEncryption(TestCase):
         dd.consent = False
         dd.save()
         self.assertFalse(dd.consent)
+
+
+    def create_donation(self, project, data):
+        blueprint = self.base_blueprint if project == self.base_project else self.alt_blueprint
+        participant = self.base_participant if project == self.base_project else self.alt_participant
+        return DataDonation.objects.create(
+            project=project, blueprint=blueprint, participant=participant,
+            consent=True, status='some status', data=data)
+
+    def test_iter_stored_data_reads_deferred_data_in_pieces(self):
+        dd = self.create_donation(self.base_project, self.raw_data_long)
+        stored = bytes(DataDonation.objects.get(pk=dd.pk).data)
+        deferred = DataDonation.objects.defer('data').get(pk=dd.pk)
+
+        with mock.patch('ddm.encryption.models.STORED_DATA_PIECE_SIZE', 50), \
+                CaptureQueriesContext(connection) as queries:
+            pieces = list(deferred.iter_stored_data())
+
+        self.assertEqual(stored, b''.join(pieces))
+        self.assertTrue(all(len(piece) <= 50 for piece in pieces))
+        self.assertGreater(len(pieces), 10)
+        # One query for the length and one per piece.
+        self.assertEqual(1 + len(pieces), len(queries.captured_queries))
+        self.assertIn('data', deferred.get_deferred_fields())
+
+    def test_iter_stored_data_of_loaded_data(self):
+        dd = self.create_donation(self.base_project, self.raw_data_long)
+        loaded = DataDonation.objects.get(pk=dd.pk)
+        with CaptureQueriesContext(connection) as queries:
+            pieces = list(loaded.iter_stored_data(piece_size=50))
+        self.assertEqual(bytes(loaded.data), b''.join(pieces))
+        self.assertEqual(0, len(queries.captured_queries))
+
+    def test_get_decrypted_data_of_deferred_data(self):
+        for project, secret in [(self.base_project, self.base_project.secret_key),
+                                (self.alt_project, 'test1234')]:
+            with self.subTest(project=project.name):
+                dd = self.create_donation(project, self.raw_data_long)
+                deferred = DataDonation.objects.defer('data').get(pk=dd.pk)
+                with mock.patch('ddm.encryption.models.STORED_DATA_PIECE_SIZE', 50):
+                    self.assertEqual(
+                        self.raw_data_long,
+                        deferred.get_decrypted_data(secret=secret, salt=project.get_salt()))
+                    with self.assertRaises(ValueError):
+                        deferred.get_decrypted_data(secret='invalidSecret1234', salt=project.get_salt())
+                self.assertIn('data', deferred.get_deferred_fields())
+
+    def test_iter_decrypted_data(self):
+        dd = self.create_donation(self.base_project, self.raw_data_long)
+        deferred = DataDonation.objects.defer('data').get(pk=dd.pk)
+        decryptor = Decryption(self.base_project.secret_key, self.base_project.get_salt())
+        with mock.patch('ddm.encryption.models.STORED_DATA_PIECE_SIZE', 50):
+            decrypted = b''.join(deferred.iter_decrypted_data(decryptor))
+        self.assertEqual(json.dumps(self.raw_data_long).encode('utf-8'), decrypted)
+
+    def test_iter_decrypted_data_stored_with_previous_implementation(self):
+        data = ['some_data', 300 * 'ä😀']
+        dd = self.create_donation(self.base_project, data)
+        DataDonation.objects.filter(pk=dd.pk).update(data=legacy_encrypt(
+            data, self.base_project.secret_key, self.base_project.get_salt()))
+        deferred = DataDonation.objects.defer('data').get(pk=dd.pk)
+        decryptor = Decryption(self.base_project.secret_key, self.base_project.get_salt())
+        with mock.patch('ddm.encryption.models.STORED_DATA_PIECE_SIZE', 33):
+            decrypted = b''.join(deferred.iter_decrypted_data(decryptor))
+        self.assertEqual(data, json.loads(decrypted))

@@ -7,6 +7,7 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.forms import model_to_dict
 from django.utils import timezone
+from django.utils.functional import SimpleLazyObject
 
 from polymorphic.models import PolymorphicModel
 
@@ -186,12 +187,15 @@ class QuestionBase(FilterConditionMixin, PolymorphicModel):
         if self.is_general():
             donated_data = None
         else:
-            data_donation = DataDonation.objects.get(
+            # The donated data is only read and decrypted if the question
+            # actually references it, as it can be very large.
+            data_donation = DataDonation.objects.defer('data').get(
                 participant=participant,
                 blueprint=self.blueprint
             )
-            donated_data = data_donation.get_decrypted_data(
-                secret=self.project.secret_key, salt=self.project.get_salt())
+            donated_data = SimpleLazyObject(
+                lambda: data_donation.get_decrypted_data(
+                    secret=self.project.secret_key, salt=self.project.get_salt()))
 
         context = {}
         context.update(participant.get_context_data())

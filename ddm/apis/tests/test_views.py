@@ -1,5 +1,9 @@
+import json
+from unittest import mock
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings, Client
+from django.http import StreamingHttpResponse
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.timezone import localtime
@@ -11,6 +15,10 @@ from ddm.apis.serializers import (
     ProjectSerializer
 )
 from ddm.datadonation.models import DataDonation, DonationBlueprint
+from ddm.datadonation.tests.helpers import (
+    alter_stored_data, consume_streaming_response, streamed_json
+)
+from ddm.logging.models import ExceptionLogEntry
 from ddm.participation.models import Participant
 from ddm.projects.models import DonationProject, ResearchProfile
 from ddm.questionnaire.models import OpenQuestion, QuestionnaireResponse
@@ -215,7 +223,9 @@ class TestAPIs(TestCase):
         ) + f'?participants={self.participant_a.external_id},nonsense&include_data=true'
         response = client.get(url)
         self.assertEqual(response.status_code, 200)
-        self.assertDictEqual(response.data, expected_response)
+        self.assertIsInstance(response, StreamingHttpResponse)
+        self.assertEqual(response['Content-Type'], 'application/json')
+        self.assertDictEqual(streamed_json(response), expected_response)
 
     def test_donations_api_get_with_valid_api_credentials_specific_blueprint(self):
         token = self.project_base.create_token()
@@ -259,7 +269,37 @@ class TestAPIs(TestCase):
         )
         response = client.get(url + query_string)
         self.assertEqual(response.status_code, 200)
-        self.assertDictEqual(response.data, expected_response)
+        self.assertDictEqual(streamed_json(response), expected_response)
+
+        # Same result when the stored data is read in many small pieces.
+        with mock.patch('ddm.encryption.models.STORED_DATA_PIECE_SIZE', 16):
+            response = client.get(url + query_string)
+            self.assertDictEqual(streamed_json(response), expected_response)
+
+    def test_donations_api_aborts_response_if_integrity_check_fails(self):
+        token = self.project_base.create_token()
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION='Token ' + token.key)
+        alter_stored_data(self.donation_pB_a)
+
+        url = reverse('ddm_apis:donations', args=[self.project_base.url_id]) + (
+            f'?participants={self.participant_a.external_id},'
+            f'{self.participant_b.external_id}&include_data=true'
+        )
+        response = client.get(url)
+        self.assertEqual(response.status_code, 200)
+        content, error = consume_streaming_response(response)
+
+        self.assertIsInstance(error, ValueError)
+        # The data of the intact donation was sent, but the response is
+        # incomplete and cannot be parsed.
+        self.assertIn(b'data1_pA_bpA', content)
+        with self.assertRaises(ValueError):
+            json.loads(content)
+        self.assertTrue(ExceptionLogEntry.objects.filter(
+            project=self.project_base,
+            message__contains=f'donation {self.donation_pB_a.pk}'
+        ).exists())
 
     def test_donations_api_get_omits_data_by_default(self):
         token = self.project_base.create_token()
