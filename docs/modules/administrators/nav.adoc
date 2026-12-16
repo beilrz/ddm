@@ -3,4 +3,5 @@
 ** xref:administrators:topics/index.adoc[Topic References]
 *** xref:administrators:topics/customize_ckeditor_configs.adoc[CKEditor Configuration]
 *** xref:administrators:topics/customize_admin_templates.adoc[Template Customization]
+*** xref:administrators:topics/export_donations.adoc[Exporting Donations and Backups]
 *** xref:administrators:topics/user_authentication.adoc[User Authentication]

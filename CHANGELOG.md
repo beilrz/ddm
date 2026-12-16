@@ -10,7 +10,21 @@
 
 - **Invalid donations are rejected instead of skipped**: Previously, if a submitted data donation was invalid (e.g., the upload was not a ZIP file, `data_donation.json` was missing or malformed, it referenced a blueprint that does not belong to the project, or the data or the `consent`/`status` information of a blueprint was missing), the problem was only logged in the Project Log and the participant was forwarded to the next step as if the donation had succeeded. Depending on the problem, nothing or only the donations of some blueprints were stored. Now, the whole submission is rejected: Nothing is stored, the participant stays on the data donation page, the server answers with status 400, and the uploader shows the same error message as for other failed submissions, asking the participant to try again and to contact the study team if the problem persists. The reason is still logged in the Project Log. All blueprint entries are checked before any data is encrypted, so an invalid submission is rejected quickly. Malformed entries that previously caused a server error (e.g., a `null` entry or a non-numeric blueprint ID) are now rejected the same way. Data that is not valid UTF-8 is still repaired and stored, with a warning in the Project Log.
 
+- **Donated data is streamed when it is read back**: The donation download in the Data Center and the Donations API with `include_data=true` now read a donation's data from the database in pieces and send it while it is being decrypted, instead of loading, parsing and re-serializing all of it in memory. Donations of any size that could be stored can now be read back: previously, reading a donation failed on PostgreSQL once its stored (encrypted) data exceeded 512 MiB (about 384 MiB of extracted data) with `invalid memory alloc request size`, and the server needed up to 25 times the size of the donated data in memory (9 to 10 GiB for 370 MiB of donated data). Now, the server's memory use stays at about 300 MiB regardless of the size (measured for donations of up to 760 MiB of extracted data). The donated data is passed on as it was donated, without being parsed: the content of downloads and API responses is unchanged, but the responses no longer have a `Content-Length` header.
+
+- **Aborted reads of corrupted donations**: As the integrity of a donation's data (verified by the encryption) can only be confirmed once all of it has been decrypted, a download or API response that contains a donation failing the check is aborted while it is being sent: the ZIP file of a download is left incomplete and cannot be opened, the API response is not valid JSON, and the failure is recorded in the project's exception log. Previously, such a request failed with a server error.
+
+- **Donation download only for participants of the project**: The donation download of a project returns 404 for participants of other projects.
+
+### Added
+
+- **`export_donations` management command**: Exports the decrypted donated data of a project to a directory, with one JSON file per donation, an overview (`donations.csv`) and the checksums of all files (`SHA256SUMS`). Donations of any size are exported in pieces; donations that fail the integrity check are reported and not written. See "Exporting Donations and Backups" in the administrator documentation, which also explains why `pg_dump` cannot back up donations larger than about 384 MiB.
+
 ### Fixed
+
+- **Questionnaire with questions linked to a blueprint**: The questionnaire page no longer loads a participant's donated data to check whether a question linked to a blueprint is shown, and only reads and decrypts it if the question text or item labels reference `donated_data`. Previously, the data was loaded and decrypted for every question linked to a blueprint, which made the questionnaire page fail for participants with a donation larger than about 384 MiB (see above) and was slow otherwise (4 s and 3 GiB of memory for a donation of 370 MiB).
+
+- **Participation overview (CSV) loaded all donated data**: The participation overview no longer loads the donated data of every donation, which it does not use. Generating it was slow for projects with large donations (39 s for about 3 GB of stored donations) and failed once a donation exceeded the size that can be read at once.
 
 - **Silent upload failures**: If the data donation cannot be submitted (the server does not forward the participant to the next step, or the request does not reach the server), the uploader now shows an error message asking the participant to try again, instead of silently returning to the upload page. The failure is reported to the Project Log as a client exception of type `SUBMISSION_FAILED`, linked to the participant and including the size of the submitted file. As the server may be restarting after a crash, the report is attempted up to three times (immediately, after 5 seconds and after a further 30 seconds).
 
@@ -23,6 +37,10 @@
 ### Update Guide
 
 API clients that rely on the donated data must add `include_data=true` to their requests to the Donations API (e.g., `?participants=ID1,ID2&include_data=true`).
+
+API clients that use `include_data=true` should treat a response that cannot be parsed (or ends prematurely) as failed: this is how a donation that fails the integrity check is reported (see the project's exception log for details).
+
+Full-database backups with `pg_dump` fail as soon as a donation larger than about 384 MiB has been stored. Use a physical backup or the new `export_donations` command for the donated data (see "Exporting Donations and Backups" in the administrator documentation).
 
 Participants whose submission is invalid can no longer proceed past the data donation page. Previously, they were forwarded without (a complete) donation. If participants report that their donation cannot be submitted, check the Project Log for entries starting with "Data Donation Processing Exception".
 

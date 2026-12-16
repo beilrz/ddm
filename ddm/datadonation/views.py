@@ -1,25 +1,23 @@
-import io
-import json
-import zipfile
-
 from django import forms
 from django.contrib import messages
 from django.contrib.messages.views import SuccessMessageMixin
 from django.db.models import Q
-from django.http import HttpResponseRedirect, HttpResponse, Http404
+from django.http import HttpResponseRedirect, HttpResponse, Http404, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.urls import reverse, reverse_lazy
 from django.views.decorators.debug import sensitive_variables
 from django.views.generic.edit import CreateView, UpdateView, DeleteView, FormView
 from django.views.generic.list import ListView
 
-from ddm.apis.serializers import DataDonationSerializer
 from ddm.apis.views import DDMAPIMixin
 from ddm.datadonation.forms import (
     BlueprintEditForm, ProcessingRuleInlineFormset, SecretInputForm, InstructionsForm
 )
 from ddm.datadonation.models import (
     DonationBlueprint, DonationInstruction, FileUploader
+)
+from ddm.datadonation.streaming import (
+    iter_serialized_donation, iter_zip, needs_zip64, to_json
 )
 from ddm.encryption.models import Decryption, Encryption
 from ddm.participation.models import Participant
@@ -337,10 +335,16 @@ class DonationDownloadView(DDMAuthMixin, DDMAPIMixin, FormView):
     def get_participant(self):
         """ Returns participant instance. """
         participant_id = self.kwargs.get('participant_id')
-        return get_object_or_404(Participant, external_id=participant_id)
+        return get_object_or_404(
+            Participant, external_id=participant_id, project=self.project)
 
     def get_donations(self, participant):
-        return participant.datadonation_set.all()
+        """
+        Returns the participant's donations without their data, which is read
+        in pieces while the response is sent (see get_data_response()).
+        """
+        return participant.datadonation_set.select_related(
+            'blueprint', 'participant').defer('data').order_by('pk')
 
     @sensitive_variables()
     def form_valid(self, form):
@@ -382,43 +386,47 @@ class DonationDownloadView(DDMAuthMixin, DDMAPIMixin, FormView):
     def get_filename(self, participant_id, file_type):
         return f'ddm_{self.project.url_id}_donations_{participant_id}.{file_type}'
 
-    def create_zip(self, content, participant_id):
-        """ Creates a zip file in memory. """
-        buffer = io.BytesIO()
-        filename = self.get_filename(participant_id, 'json')
-        with zipfile.ZipFile(buffer, mode='w', compression=zipfile.ZIP_DEFLATED) as zf:
-            with zf.open(filename, 'w') as json_file:
-                json_content = json.dumps(
-                    content, ensure_ascii=False, separators=(',', ':'))
-                json_file.write(json_content.encode('utf-8'))
-                zf.testzip()
-        zip_in_memory = buffer.getvalue()
-        buffer.flush()
-        return zip_in_memory
-
-    def create_zip_response(self, zip_file, participant_id):
-        """ Creates an HttpResponse object containing the provided zip file. """
-        filename = self.get_filename(participant_id, 'zip')
-        response = HttpResponse(zip_file, content_type='application/zip')
-        response['Content-Length'] = len(zip_file)
-        response['Content-Disposition'] = f'attachment; filename={filename}.zip'
-        return response
+    @staticmethod
+    def iter_donations_json(donations, decryptor):
+        """
+        Yields the JSON list holding the participant's donations in chunks:
+        [{"blueprint_id": ..., "blueprint_name": ..., "donation": {...}}, ...]
+        with each donation as serialized by DataDonationSerializer.
+        """
+        yield b'['
+        for i, donation in enumerate(donations):
+            blueprint = donation.blueprint
+            yield ((',' if i else '') + '{'
+                   f'"blueprint_id":{to_json(donation.blueprint_id)},'
+                   f'"blueprint_name":{to_json(blueprint.name if blueprint else None)},'
+                   '"donation":').encode('utf-8')
+            yield from iter_serialized_donation(donation, decryptor)
+            yield b'}'
+        yield b']'
 
     @sensitive_variables()
     def get_data_response(self, decryptor, *args, **kwargs):
+        """
+        Returns the participant's donations as a ZIP file holding one JSON
+        file.
+
+        The response is streamed: the donated data is read, decrypted and
+        compressed while it is sent, so that it is never held in memory as a
+        whole. If the data of a donation fails the integrity check, sending is
+        aborted before the ZIP file is complete, so that the download fails and
+        the incomplete file cannot be opened.
+        """
         participant = self.get_participant()
         donations = self.get_donations(participant)
 
-        result = []
-        for donation in donations:
-            result.append({
-                'blueprint_id': donation.blueprint.pk,
-                'blueprint_name': donation.blueprint.name,
-                'donation': DataDonationSerializer(donation, decryptor=decryptor).data,
-            })
-
-        zip_in_mem = self.create_zip(result, participant.external_id)
-        response = self.create_zip_response(zip_in_mem, participant.external_id)
+        content = iter_zip(
+            self.get_filename(participant.external_id, 'json'),
+            self.iter_donations_json(donations, decryptor),
+            force_zip64=needs_zip64(donations)
+        )
+        response = StreamingHttpResponse(content, content_type='application/zip')
+        filename = self.get_filename(participant.external_id, 'zip')
+        response['Content-Disposition'] = f'attachment; filename={filename}.zip'
 
         self.create_event_log(
             descr='Donation download registered.',

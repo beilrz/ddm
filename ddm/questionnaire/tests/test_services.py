@@ -1,6 +1,10 @@
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
+
+from ddm.datadonation.models import DataDonation, DonationBlueprint
 
 from ddm.logging.models import ExceptionLogEntry
 from ddm.participation.models import Participant
@@ -10,7 +14,9 @@ from ddm.questionnaire.models import (
     QuestionnaireResponse, FilterCondition, OpenQuestion,
     get_filter_config_id, FilterSourceTypes
 )
-from ddm.questionnaire.services import save_questionnaire_response_to_db, create_filter_config
+from ddm.questionnaire.services import (
+    save_questionnaire_response_to_db, create_filter_config, create_questionnaire_config
+)
 
 User = get_user_model()
 
@@ -165,3 +171,43 @@ class TestCreateFilterConfig(TestCase):
             name='Empty Project', slug='empty', owner=self.profile)
         config = create_filter_config(empty_project)
         self.assertEqual(config, {})
+
+
+class TestCreateQuestionnaireConfig(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        user = User.objects.create_user(
+            username='owner', password='123', email='owner@mail.com')
+        cls.project = DonationProject.objects.create(
+            name='Project', slug='project', owner=ResearchProfile.objects.create(user=user))
+        cls.blueprint = DonationBlueprint.objects.create(
+            project=cls.project, name='Blueprint', expected_fields='"a"')
+        cls.participant = Participant.objects.create(
+            project=cls.project, start_time=timezone.now())
+        DataDonation.objects.create(
+            project=cls.project, blueprint=cls.blueprint, participant=cls.participant,
+            consent=True, status='success', data=[{'title': 'first title'}])
+        OpenQuestion.objects.create(
+            project=cls.project, name='General', variable_name='general',
+            text='General question', index=1)
+        cls.linked = OpenQuestion.objects.create(
+            project=cls.project, blueprint=cls.blueprint, name='Linked',
+            variable_name='linked', text='Linked question', index=2)
+
+    def test_donated_data_is_not_loaded_if_not_referenced(self):
+        data_column = '.'.join([
+            connection.ops.quote_name(DataDonation._meta.db_table),
+            connection.ops.quote_name('data')
+        ])
+        with CaptureQueriesContext(connection) as queries:
+            config = create_questionnaire_config(self.project, self.participant)
+
+        self.assertEqual(['General question', 'Linked question'], [q['text'] for q in config])
+        for query in queries.captured_queries:
+            self.assertNotIn(data_column, query['sql'])
+
+    def test_donated_data_is_rendered_if_referenced(self):
+        self.linked.text = 'Your first title: {{ donated_data.0.title }}'
+        self.linked.save()
+        config = create_questionnaire_config(self.project, self.participant)
+        self.assertEqual('Your first title: first title', config[1]['text'])
